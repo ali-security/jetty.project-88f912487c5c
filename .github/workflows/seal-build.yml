@@ -1,0 +1,171 @@
+name: seal-build
+
+# Upstream Jetty 9.3.x has no GitHub Actions CI (it builds on Jenkins, see
+# Jenkinsfile: JDK 8 + Maven 3, `mvn -B clean install`). This workflow builds
+# the jetty-security module (main jar + -config jar) and runs its full test
+# suite, plus jetty-client's authentication tests (HttpClientAuthenticationTest,
+# HttpAuthenticationStoreTest), which exercise jetty-client's
+# DigestAuthentication against jetty-security's authenticators.
+#
+# JDK: Zulu 8u172 (the JDK 8 update current at the 9.3.24 release). The
+# jetty-client tests are parameterized over plain HTTP and HTTPS with the 2012
+# test keystore; on a current 8u JSSE the HTTPS half times out, on 8u172 it runs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector(s) for jetty-security/jetty-client (empty = full suite)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_VERSION: "3.9.4"
+      MAVEN_OPTS: "-Xms256m -Xmx1024m -Djava.awt.headless=true"
+      # Lint / static-analysis / licence-header / enforcer / doc gates are not tests.
+      MVN_ARGS: >-
+        -B -V -e
+        -Dpmd.skip=true
+        -Dlicense.skip=true
+        -Denforcer.skip=true
+        -Dfindbugs.skip=true
+        -Dcheckstyle.skip=true
+        -Dclirr.skip=true
+        -Dmaven.javadoc.skip=true
+        -Dmaven.source.skip=true
+        -Dgpg.skip=true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: m2-jetty-9.3-${{ hashFiles('**/pom.xml') }}
+          restore-keys: m2-jetty-9.3-
+
+      # Zulu 8u172 ships 2018-era root certificates; its cacerts is replaced with
+      # a current one from a JDK preinstalled on the runner image.
+      - name: Set up Zulu JDK 8u172
+        run: |
+          set -euo pipefail
+          CACERTS=""
+          for c in "${JAVA_HOME_8_X64:-}/jre/lib/security/cacerts" "${JAVA_HOME_11_X64:-}/lib/security/cacerts" \
+                   "${JAVA_HOME_17_X64:-}/lib/security/cacerts" "${JAVA_HOME_21_X64:-}/lib/security/cacerts" \
+                   /etc/ssl/certs/java/cacerts; do
+            if [ -f "$c" ]; then CACERTS="$c"; break; fi
+          done
+          echo "Using cacerts from: $CACERTS"
+          test -n "$CACERTS"
+          ZULU=zulu8.30.0.1-ca-jdk8.0.172-linux_x64
+          mkdir -p "$RUNNER_TEMP/jdk8u172"
+          curl -fsSL --retry 5 --retry-all-errors "https://cdn.azul.com/zulu/bin/${ZULU}.tar.gz" -o "$RUNNER_TEMP/zulu.tar.gz"
+          tar xzf "$RUNNER_TEMP/zulu.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/jdk8u172"
+          cp "$CACERTS" "$RUNNER_TEMP/jdk8u172/jre/lib/security/cacerts"
+          echo "JAVA_HOME=$RUNNER_TEMP/jdk8u172" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/jdk8u172/bin" >> "$GITHUB_PATH"
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/maven.tar.gz" \
+            "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+          tar -xzf "$RUNNER_TEMP/maven.tar.gz" -C "$RUNNER_TEMP"
+          MVN_HOME="$RUNNER_TEMP/apache-maven-${MAVEN_VERSION}"
+          # jetty-version-maven-plugin's parent chain lives on repo.jenkins-ci.org;
+          # reach it over https (Maven 3.8+ blocks plain-http repositories).
+          cat > "$MVN_HOME/conf/settings.xml" <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>central-https</id>
+                <mirrorOf>*,!jenkins-ci</mirrorOf>
+                <url>https://repo.maven.apache.org/maven2</url>
+              </mirror>
+            </mirrors>
+            <profiles>
+              <profile>
+                <id>jenkins-ci</id>
+                <repositories>
+                  <repository>
+                    <id>jenkins-ci</id>
+                    <url>https://repo.jenkins-ci.org/public/</url>
+                    <snapshots><enabled>false</enabled></snapshots>
+                  </repository>
+                </repositories>
+                <pluginRepositories>
+                  <pluginRepository>
+                    <id>jenkins-ci</id>
+                    <url>https://repo.jenkins-ci.org/public/</url>
+                    <snapshots><enabled>false</enabled></snapshots>
+                  </pluginRepository>
+                </pluginRepositories>
+              </profile>
+            </profiles>
+            <activeProfiles>
+              <activeProfile>jenkins-ci</activeProfile>
+            </activeProfiles>
+          </settings>
+          EOF
+          echo "$MVN_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Build jetty-security and jetty-client dependencies
+        run: |
+          java -version
+          mvn $MVN_ARGS clean install -pl jetty-security,jetty-client -am -DskipTests
+
+      - name: Build and test jetty-security / jetty-client authentication
+        run: |
+          set -euo pipefail
+          FILTER="${{ inputs.test-filter }}"
+          if [ -n "$FILTER" ]; then
+            mvn $MVN_ARGS install -pl jetty-security,jetty-client -DfailIfNoTests=false "-Dtest=${FILTER// /,}"
+          else
+            # jetty-security: full module suite (also produces the main + -config jars).
+            mvn $MVN_ARGS install -pl jetty-security
+            # jetty-client: the authentication tests covering DigestAuthentication.
+            mvn $MVN_ARGS test -pl jetty-client -DfailIfNoTests=false \
+              "-Dtest=HttpClientAuthenticationTest,HttpAuthenticationStoreTest"
+          fi
+
+      - name: Test summary
+        if: always()
+        shell: python
+        run: |
+          import glob, xml.etree.ElementTree as ET
+          tot = fail = err = skip = 0
+          for mod in ("jetty-security", "jetty-client"):
+              for f in sorted(glob.glob(f"{mod}/target/surefire-reports/TEST-*.xml")):
+                  r = ET.parse(f).getroot()
+                  t = fa = e = s = 0
+                  skipped = []
+                  for tc in r.iter("testcase"):
+                      t += 1
+                      if tc.find("failure") is not None:
+                          fa += 1
+                      elif tc.find("error") is not None:
+                          e += 1
+                      elif tc.find("skipped") is not None:
+                          s += 1
+                          sk = tc.find("skipped")
+                          skipped.append(f"  SKIPPED {tc.get('classname')}#{tc.get('name')}: {sk.get('message') or '(no message)'}")
+                  tot += t; fail += fa; err += e; skip += s
+                  print(f"[{mod}] {r.get('name')}: tests={t} failures={fa} errors={e} skipped={s}")
+                  for line in skipped:
+                      print(line)
+          print(f"TOTAL tests run: {tot}, passed: {tot - fail - err - skip}, failures: {fail}, errors: {err}, skipped: {skip}")
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jetty-security-jars
+          path: |
+            jetty-security/target/jetty-security-*.jar
+            !jetty-security/target/jetty-security-*-sources.jar
+            !jetty-security/target/jetty-security-*-javadoc.jar
+            !jetty-security/target/jetty-security-*-tests.jar
+          if-no-files-found: error
